@@ -1,5 +1,14 @@
 # XMG Backlight Installer
 
+> [!IMPORTANT]
+> **Superseded by [XMG Control Center for Linux](https://github.com/Darayavaush-84/XMG-Control-Center-Linux)**
+>
+> On the **XMG NEO 15 (E20)**, the new app brings keyboard lighting, the front light bar, hardware profiles and fan monitoring together in KDE Plasma.
+>
+> Before switching, [check your hardware](https://github.com/Darayavaush-84/XMG-Control-Center-Linux#tested-hardware). The new app supports the ITE 8291 keyboard with USB ID `048d:6004`, revision `0003`. The other USB IDs listed below are specific to this installer.
+>
+> [Download the latest Control Center](https://github.com/Darayavaush-84/XMG-Control-Center-Linux/releases/latest) · [Installation guide](https://github.com/Darayavaush-84/XMG-Control-Center-Linux/blob/main/INSTALL.md)
+
 XMG Backlight Installer deploys XMG Backlight Management, a PySide6 GUI for
 ITE 8291 RGB keyboard controllers used in XMG/Tongfang laptops. Release 2.5.0-rc1
 ships its own audited driver wheel: it does not depend on, replace, or fall
