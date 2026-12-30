@@ -11,7 +11,7 @@
 
 XMG Backlight Installer deploys XMG Backlight Management, a PySide6 GUI for
 ITE 8291 RGB keyboard controllers used in XMG/Tongfang laptops. Release
-2.6.0-rc5 uses one user service and three capability-driven backends: TUXEDO
+2.6.0 uses one user service and three capability-driven backends: TUXEDO
 Control Center D-Bus, the kernel LED interface, and exclusive direct USB. It
 ships its own audited driver wheel and never falls back to an unrelated
 `ite8291r3-ctl` installation.
@@ -160,7 +160,7 @@ locked document:
 ~/.config/backlight-linux/state.json
 ```
 
-Release 2.6.0-rc5 preserves the one-time migration of the older `profile.json`
+Release 2.6.0 preserves the one-time migration of the older `profile.json`
 and `settings.json` documents
 once. Writes use a unique temporary file, `fsync`, and atomic replacement.
 Profile revisions prevent stale writers from overwriting newer state. Renaming

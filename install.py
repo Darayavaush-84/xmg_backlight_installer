@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transactional installer for XMG Backlight Management 2.6.0-rc5."""
+"""Transactional installer for XMG Backlight Management 2.6.0."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from installer_lib.udev import format_udev_rule, rule_grants_world_write
 from installer_lib.versioning import is_newer_version
 
 APP_NAME = "XMG Backlight Management"
-APP_VERSION = "2.6.0-rc5"
+APP_VERSION = "2.6.0"
 GUI_DEPENDENCY = "PySide6==6.11.0"
 MINIMUM_PYTHON = (3, 10)
 GUI_CLOSE_TIMEOUT_SECONDS = 20.0

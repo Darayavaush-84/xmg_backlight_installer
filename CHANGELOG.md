@@ -1,5 +1,23 @@
 # Changelog
 
+## v2.6.0 (2026-12-30)
+
+> [!IMPORTANT]
+> **Superseded by [XMG Control Center for Linux](https://github.com/Darayavaush-84/XMG-Control-Center-Linux) on the XMG NEO 15 (E20).**
+>
+> The new app supports the ITE 8291 keyboard with USB ID `048d:6004`, revision `0003`. [Check your hardware](https://github.com/Darayavaush-84/XMG-Control-Center-Linux#tested-hardware) before switching. [Download the latest Control Center](https://github.com/Darayavaush-84/XMG-Control-Center-Linux/releases/latest).
+
+This stable release has the same functionality as v2.6.0-rc5.
+
+### Changes since v2.1.0
+
+* One user service handles keyboard lighting, resume and AC/battery profiles. It checks TUXEDO Control Center first, then the kernel LED interface, then direct USB.
+* The bundled driver adds support for `048d:600b` revision `0003` and only detaches generic `usbhid`.
+* Opening the window leaves the keyboard unchanged. Saved effects are preserved when the active backend cannot apply them.
+* Fixed a profile watcher loop that could keep a CPU core busy. Improved upgrades, autostart, diagnostics and removal.
+
+All 95 automated tests passed on the release archive. This version was not retested on physical keyboards.
+
 ## v2.6.0-rc5 – 2026-08-17
 
 - Fixed autostart ownership validation for the managed disabled desktop-entry
