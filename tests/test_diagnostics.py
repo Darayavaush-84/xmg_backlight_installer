@@ -14,7 +14,12 @@ class DiagnosticsTests(unittest.TestCase):
     def test_archive_is_atomic_and_records_collection_errors(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
             diagnostics, "_capture", return_value=(None, "journal unavailable")
-        ), mock.patch.object(diagnostics, "resolve_tool", return_value=None):
+        ), mock.patch.object(
+            diagnostics.importlib.metadata,
+            "version",
+            side_effect=diagnostics.importlib.metadata.PackageNotFoundError,
+        ), mock.patch.object(diagnostics, "ServiceClient") as client:
+            client.side_effect = RuntimeError("service unavailable")
             root = Path(tmp)
             config = root / "config"
             config.mkdir()

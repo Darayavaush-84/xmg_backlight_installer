@@ -174,6 +174,11 @@ def sanitize_settings(data):
     base["battery_profile"] = str(
         data.get("battery_profile", base["battery_profile"]) or ""
     )
+    base["backend_preference"] = sanitize_choice(
+        data.get("backend_preference"),
+        ("auto", "tcc", "sysfs", "usb"),
+        "auto",
+    )
     language_value = normalize_language_code(data.get("language", ""))
     base["language"] = language_value if language_value in LANGUAGE_LABELS else ""
     return base

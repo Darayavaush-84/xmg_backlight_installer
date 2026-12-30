@@ -72,7 +72,7 @@ class TrayMixin:
 
     def on_tray_profile_selected(self, name):
         if name == self.active_profile_name:
-            self.restore_profile_after_startup(
+            self.apply_saved_profile(
                 lambda success: success
                 and self.notify(
                     APP_DISPLAY_NAME,

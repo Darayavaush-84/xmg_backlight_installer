@@ -32,7 +32,6 @@ class FunctionTask(QtCore.QRunnable):
     def run(self):
         self._started.set()
         if self._cancelled.is_set():
-            self.signals.finished.emit()
             return
         try:
             result = self.function()

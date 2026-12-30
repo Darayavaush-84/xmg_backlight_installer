@@ -129,6 +129,12 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(settings["start_in_tray"])
         self.assertTrue(settings["show_notifications"])
 
+    def test_backend_preference_is_validated_without_changing_profiles(self):
+        settings = storage.sanitize_settings({"backend_preference": "tcc"})
+        self.assertEqual(settings["backend_preference"], "tcc")
+        invalid = storage.sanitize_settings({"backend_preference": "detach-kernel"})
+        self.assertEqual(invalid["backend_preference"], "auto")
+
     def test_single_instance_lock_is_stable_and_not_unlinked(self):
         first = storage.acquire_single_instance_lock()
         self.assertIsNotNone(first)

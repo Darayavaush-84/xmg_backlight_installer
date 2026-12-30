@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import importlib.metadata
 import os
 import platform
 import subprocess
@@ -12,11 +13,11 @@ from datetime import datetime
 
 from .constants import (
     APP_VERSION,
-    AUTOMATION_SERVICE_NAME,
+    BACKLIGHT_SERVICE_NAME,
     CONFIG_DIR,
     INSTALLER_LOG_PATH,
 )
-from .driver import resolve_tool
+from .service_client import ServiceClient
 
 
 def _capture(command: list[str], timeout: float = 10.0) -> tuple[str | None, str | None]:
@@ -66,17 +67,32 @@ def create_diagnostics_archive(
                     "journalctl",
                     "--user",
                     "-u",
-                    AUTOMATION_SERVICE_NAME,
+                    BACKLIGHT_SERVICE_NAME,
                     "--since",
                     "24 hours ago",
                     "--no-pager",
                 ]
             )
             if journal:
-                archive.writestr("automation-service.log", journal + "\n")
-                included.append("automation-service.log")
+                archive.writestr("backlight-service.log", journal + "\n")
+                included.append("backlight-service.log")
             if journal_error:
-                errors.append(f"automation-service.log: {journal_error}")
+                errors.append(f"backlight-service.log: {journal_error}")
+
+            try:
+                client = ServiceClient()
+                backend_report = {
+                    "status": client.get_backend_status(),
+                    "capabilities": client.get_capabilities(),
+                    "state": client.get_state().to_dict(),
+                }
+                archive.writestr(
+                    "backend-status.json",
+                    json.dumps(backend_report, indent=2, sort_keys=True) + "\n",
+                )
+                included.append("backend-status.json")
+            except Exception as exc:
+                errors.append(f"backend-status.json: {exc}")
 
             for filename in ("state.json",):
                 source = os.path.join(config_dir, filename)
@@ -97,15 +113,13 @@ def create_diagnostics_archive(
                 f"App version: {APP_VERSION}",
                 f"System: {platform.platform()}",
             ]
-            tool = resolve_tool()
-            if tool:
-                version, version_error = _capture([tool, "--version"], timeout=5)
-                if version:
-                    system_info.append(f"Driver: {version}")
-                if version_error:
-                    errors.append(f"driver version: {version_error}")
-            else:
-                errors.append("driver version: bundled CLI not found")
+            try:
+                system_info.append(
+                    "Direct USB driver: "
+                    + importlib.metadata.version("ite8291r3-ctl")
+                )
+            except importlib.metadata.PackageNotFoundError:
+                errors.append("driver version: bundled package not found")
             archive.writestr("system-info.txt", "\n".join(system_info) + "\n")
             included.append("system-info.txt")
             archive.writestr(

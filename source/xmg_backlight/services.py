@@ -11,9 +11,9 @@ import tempfile
 from .constants import (
     APP_DISPLAY_NAME,
     APP_ROOT,
-    AUTOMATION_SERVICE_NAME,
-    AUTOMATION_SERVICE_PATH,
     AUTOSTART_ENTRY,
+    BACKLIGHT_SERVICE_NAME,
+    BACKLIGHT_SERVICE_PATH,
     POWER_MONITOR_SERVICE_NAME,
     POWER_MONITOR_SERVICE_PATH,
     PYTHON_EXECUTABLE,
@@ -64,15 +64,31 @@ def _atomic_text_write(path: str, contents: str) -> None:
         raise
 
 
-def autostart_entry_contents():
+def autostart_entry_contents(*, enabled=True):
+    state_lines = (
+        "X-GNOME-Autostart-enabled=true\n"
+        if enabled
+        else "X-GNOME-Autostart-enabled=false\nHidden=true\n"
+    )
     return (
         "# Managed by XMG Backlight\n"
         "[Desktop Entry]\n"
         "Type=Application\n"
         f"Name={APP_DISPLAY_NAME}\n"
         f"Exec={module_exec('xmg_backlight.app')}\n"
-        "X-GNOME-Autostart-enabled=true\n"
+        f"{state_lines}"
         "Comment=Start keyboard backlight manager minimized in system tray.\n"
+    )
+
+
+def _owned_autostart_contents():
+    enabled = autostart_entry_contents(enabled=True)
+    disabled = autostart_entry_contents(enabled=False)
+    return (
+        enabled,
+        enabled.split("\n", 1)[1],
+        disabled,
+        disabled.split("\n", 1)[1],
     )
 
 
@@ -81,37 +97,39 @@ def is_autostart_enabled():
         return False
     try:
         with open(AUTOSTART_ENTRY, "r", encoding="utf-8") as handle:
-            return handle.read() == autostart_entry_contents()
+            contents = handle.read()
+        enabled = autostart_entry_contents(enabled=True)
+        return contents in (enabled, enabled.split("\n", 1)[1])
     except OSError:
         return False
 
 
 def create_autostart_entry():
-    contents = autostart_entry_contents()
+    contents = autostart_entry_contents(enabled=True)
     _assert_replaceable_user_file(
         AUTOSTART_ENTRY,
-        allowed_contents=(contents, contents.split("\n", 1)[1]),
+        allowed_contents=_owned_autostart_contents(),
     )
     _atomic_text_write(AUTOSTART_ENTRY, contents)
 
 
 def remove_autostart_entry():
-    contents = autostart_entry_contents()
-    _remove_owned_user_file(
-        AUTOSTART_ENTRY, allowed_contents=(contents, contents.split("\n", 1)[1])
+    return _remove_owned_user_file(
+        AUTOSTART_ENTRY, allowed_contents=_owned_autostart_contents()
     )
 
 
-def automation_service_contents():
+def backlight_service_contents():
     return (
         "# Managed by XMG Backlight\n"
         "[Unit]\n"
-        "Description=XMG keyboard backlight automation\n"
+        "Description=XMG keyboard backlight coordinator\n"
         "After=graphical-session.target dbus.service\n"
         "PartOf=graphical-session.target\n\n"
         "[Service]\n"
-        "Type=simple\n"
-        f"ExecStart={module_exec('xmg_backlight.automation_daemon')}\n"
+        "Type=dbus\n"
+        "BusName=org.xmg.Backlight\n"
+        f"ExecStart={module_exec('xmg_backlight.service')}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
         "NoNewPrivileges=yes\n"
@@ -121,19 +139,19 @@ def automation_service_contents():
     )
 
 
-def ensure_automation_service_file():
-    contents = automation_service_contents()
+def ensure_backlight_service_file():
+    contents = backlight_service_contents()
     _assert_replaceable_user_file(
-        AUTOMATION_SERVICE_PATH,
+        BACKLIGHT_SERVICE_PATH,
         allowed_contents=(contents, contents.split("\n", 1)[1]),
     )
-    _atomic_text_write(AUTOMATION_SERVICE_PATH, contents)
+    _atomic_text_write(BACKLIGHT_SERVICE_PATH, contents)
 
 
-def remove_automation_service_file():
-    contents = automation_service_contents()
+def remove_backlight_service_file():
+    contents = backlight_service_contents()
     _remove_owned_user_file(
-        AUTOMATION_SERVICE_PATH,
+        BACKLIGHT_SERVICE_PATH,
         allowed_contents=(contents, contents.split("\n", 1)[1]),
     )
 
@@ -191,8 +209,8 @@ def systemctl_user(args):
     )
 
 
-def automation_service_status():
-    rc, out, err = systemctl_user(["is-enabled", AUTOMATION_SERVICE_NAME])
+def backlight_service_status():
+    rc, out, err = systemctl_user(["is-enabled", BACKLIGHT_SERVICE_NAME])
     if rc == 0:
         return True, "Enabled"
     detail = err or out
@@ -207,6 +225,13 @@ def automation_service_status():
 
 def _remove_legacy_automation_units():
     for name, path in (
+        (
+            "keyboard-backlight-automation.service",
+            os.path.join(
+                os.path.dirname(BACKLIGHT_SERVICE_PATH),
+                "keyboard-backlight-automation.service",
+            ),
+        ),
         (RESUME_SERVICE_NAME, RESUME_SERVICE_PATH),
         (POWER_MONITOR_SERVICE_NAME, POWER_MONITOR_SERVICE_PATH),
     ):
@@ -222,48 +247,16 @@ def _remove_legacy_automation_units():
         _remove_owned_user_file(path, legacy_markers=("xmg_backlight.",))
 
 
-def reconcile_automation_service(settings: dict):
-    desired = bool(
-        settings.get("resume_enabled", False)
-        or settings.get("power_monitor_enabled", False)
-    )
+def reconcile_backlight_service():
     try:
         _remove_legacy_automation_units()
-        if desired:
-            ensure_automation_service_file()
+        ensure_backlight_service_file()
     except OSError as exc:
         return False, str(exc)
-    if desired:
-        rc, _, err = systemctl_user(["daemon-reload"])
-        if rc != 0:
-            return False, err or "Failed to reload the systemd user daemon."
-        rc, out, err = systemctl_user(["enable", AUTOMATION_SERVICE_NAME])
-        if rc != 0:
-            return False, err or out or "Failed to enable automation service."
-        rc, out, err = systemctl_user(["restart", AUTOMATION_SERVICE_NAME])
-        if rc != 0:
-            return False, err or out or "Failed to restart automation service."
-        return True, "Automation service enabled."
-
-    if os.path.lexists(AUTOMATION_SERVICE_PATH):
-        try:
-            contents = automation_service_contents()
-            _assert_replaceable_user_file(
-                AUTOMATION_SERVICE_PATH,
-                allowed_contents=(contents, contents.split("\n", 1)[1]),
-            )
-        except OSError as exc:
-            return False, str(exc)
-        rc, out, err = systemctl_user(
-            ["disable", "--now", AUTOMATION_SERVICE_NAME]
-        )
-        if rc not in (0, 1, 5):
-            return False, err or out or "Failed to disable automation service."
-        try:
-            remove_automation_service_file()
-        except OSError as exc:
-            return False, str(exc)
     rc, _, err = systemctl_user(["daemon-reload"])
     if rc != 0:
         return False, err or "Failed to reload the systemd user daemon."
-    return True, "Automation service disabled."
+    rc, out, err = systemctl_user(["enable", "--now", BACKLIGHT_SERVICE_NAME])
+    if rc != 0:
+        return False, err or out or "Failed to enable xmg-backlightd."
+    return True, "xmg-backlightd enabled."

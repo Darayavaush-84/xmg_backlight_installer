@@ -3,12 +3,11 @@ from __future__ import annotations
 from PySide6 import QtCore, QtWidgets
 
 from .constants import AUTOSTART_ENTRY
-from .restore_profile import apply_profile
 from .services import (
-    automation_service_status,
+    backlight_service_status,
     create_autostart_entry,
     is_autostart_enabled,
-    reconcile_automation_service,
+    reconcile_backlight_service,
     remove_autostart_entry,
 )
 from .storage import StorageFormatError, write_settings_file
@@ -70,7 +69,7 @@ class AutomationMixin:
 
     def _refresh_automation_flag(self, key, flag, status_label):
         desired = bool(self.settings.get(key, False))
-        service_enabled, service_status = automation_service_status()
+        service_enabled, service_status = backlight_service_status()
         active_desired = bool(
             self.settings.get("resume_enabled", False)
             or self.settings.get("power_monitor_enabled", False)
@@ -124,7 +123,7 @@ class AutomationMixin:
         candidate[key] = desired
         try:
             write_settings_file(candidate)
-            ok, message = reconcile_automation_service(candidate)
+            ok, message = reconcile_backlight_service()
             if not ok:
                 raise OSError(message)
         except (OSError, StorageFormatError) as exc:
@@ -133,9 +132,7 @@ class AutomationMixin:
                 write_settings_file(previous)
             except (OSError, StorageFormatError) as rollback_exc:
                 rollback_errors.append(str(rollback_exc))
-            rollback_ok, rollback_message = reconcile_automation_service(previous)
-            if not rollback_ok:
-                rollback_errors.append(rollback_message)
+            # Settings rollback is sufficient: the coordinator always stays active.
             self.settings = previous
             message = str(exc)
             if rollback_errors:
@@ -158,7 +155,7 @@ class AutomationMixin:
         self.refresh_resume_controls()
         self.refresh_power_monitor_controls()
 
-    def restore_profile_after_startup(self, completion=None):
+    def apply_saved_profile(self, completion=None):
         if not self.profile_data:
             return
         self.set_status(
@@ -171,16 +168,18 @@ class AutomationMixin:
         profile = dict(self.profile_data)
 
         def completed(result):
-            success, message = result
-            if success:
+            if result.success:
                 self.is_off = int(profile.get("brightness", 40)) <= 0
                 self.update_power_button()
-            self.set_status(message, level="info" if success else "error")
+            self.set_status(
+                result.message,
+                level="info" if result.success else "error",
+            )
             if completion:
-                completion(success)
+                completion(result.success)
 
         self.run_hardware_task(
-            lambda: apply_profile(profile),
+            lambda: self.service_client.apply_profile(profile),
             completed,
             task_key="write",
             supersede=True,

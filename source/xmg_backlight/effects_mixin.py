@@ -1,25 +1,84 @@
 from __future__ import annotations
 
-from .capabilities import capability_for
-from .commands import build_profile_commands
-from .driver import format_cli_error, run_cmd, run_sequence
+from .capabilities import EFFECTS, capability_for
 from .ui_helpers import set_combo_by_data
 
+
+def supported_effect_modes(capabilities):
+    supported = []
+    if capabilities.get("staticRgb", False):
+        supported.append("static")
+    declared_effects = set(capabilities.get("effects", []))
+    supported.extend(
+        effect
+        for effect in EFFECTS
+        if effect != "static" and effect in declared_effects
+    )
+    return tuple(supported)
+
+
 class EffectsMixin:
+    def _mode_supported(self, mode=None):
+        mode = mode or self.mode.currentData() or "static"
+        capabilities = getattr(self, "backend_capabilities", {})
+        if mode == "static":
+            return bool(capabilities.get("staticRgb", False))
+        return mode in set(capabilities.get("effects", []))
+
     def update_panels(self):
-        is_static = (self.mode.currentData() == "static")
+        self._update_capability_controls()
+        is_static = self.mode.currentData() == "static"
         self.static_label.setVisible(is_static)
         self.static_color.setVisible(is_static)
         self.effect_panel.setVisible(not is_static)
         capability = capability_for(self.mode.currentData() or "static")
-        self.speed.setEnabled(capability.speed)
-        self.color.setEnabled(capability.color)
-        self.reactive.setEnabled(capability.reactive)
+        backend_supports_mode = self._mode_supported()
+        if backend_supports_mode:
+            self.mode_caption.setText(self.tr("effects.subtitle"))
+        else:
+            self.mode_caption.setText(
+                self.tr(
+                    "effects.unsupported",
+                    effect=self.mode.currentText(),
+                    backend=getattr(self, "active_backend", "unavailable").upper(),
+                )
+            )
+        self.speed.setEnabled(backend_supports_mode and capability.speed)
+        self.color.setEnabled(backend_supports_mode and capability.color)
+        self.reactive.setEnabled(backend_supports_mode and capability.reactive)
         self.direction.setEnabled(
-            capability.direction and not self.reactive.isChecked()
+            backend_supports_mode
+            and capability.direction
+            and not self.reactive.isChecked()
         )
         if self.reactive.isChecked():
             set_combo_by_data(self.direction, "none")
+        self.update_profile_save_state()
+
+    def _update_capability_controls(self):
+        capabilities = getattr(self, "backend_capabilities", {})
+        supported_modes = set(supported_effect_modes(capabilities))
+        model = self.mode.model()
+        for index in range(self.mode.count()):
+            item = model.item(index)
+            if item is not None:
+                item.setEnabled(self.mode.itemData(index) in supported_modes)
+
+        current_supported = self.mode.currentData() in supported_modes
+        self.mode.setEnabled(
+            bool(supported_modes)
+            and (len(supported_modes) > 1 or not current_supported)
+        )
+
+        static_supported = bool(capabilities.get("staticRgb", False))
+        self.static_color.setEnabled(static_supported)
+        self.static_label.setEnabled(static_supported)
+
+        brightness_supported = bool(capabilities.get("brightness", False))
+        self.b_slider.setEnabled(brightness_supported)
+        self.b_spin.setEnabled(brightness_supported)
+        self.brightness_value_label.setEnabled(brightness_supported)
+        self.btn_power.setEnabled(bool(capabilities.get("power", False)))
 
     def update_power_button(self):
         if not hasattr(self, "btn_power"):
@@ -31,7 +90,7 @@ class EffectsMixin:
         self.btn_power.style().polish(self.btn_power)
 
     def on_reactive_toggled(self, checked):
-        self.direction.setEnabled(not checked)
+        self.direction.setEnabled(not checked and self._mode_supported())
         if checked:
             set_combo_by_data(self.direction, "none")
 
@@ -39,48 +98,38 @@ class EffectsMixin:
         self.update_panels()
         self.schedule_apply()
 
-    def on_brightness_changed(self, v):
+    def on_brightness_changed(self, value):
         if self._suppress:
             return
-        v = int(v)
-        self.last_brightness = v
+        value = int(value)
+        self.last_brightness = value
         self.refresh_profile_dirty_state()
-        if v <= 0:
+        if value <= 0:
             self.brightness_timer.stop()
             self.on_power_off()
             return
         self.brightness_timer.start()
 
-    def on_power_on(self, on_success=None):
-        v = self.last_brightness if self.last_brightness > 0 else 40
-        self._suppress = True
-        self.b_spin.setValue(v)
-        self._suppress = False
-        def completed():
-            self.is_off = False
+    def _complete_apply(self, result, on_success=None):
+        self.set_status(result.message, level="info" if result.success else "error")
+        if result.success and result.state is not None and result.state.power is not None:
+            self.is_off = not result.state.power
             self.update_power_button()
-            if on_success:
-                on_success()
+        if result.success and on_success:
+            on_success()
 
-        self.apply_current_mode(allow_when_off=True, on_success=completed)
+    def on_power_on(self, on_success=None):
+        value = self.last_brightness if self.last_brightness > 0 else 40
+        self._suppress = True
+        self.b_spin.setValue(value)
+        self._suppress = False
+        self.apply_current_mode(allow_when_off=True, on_success=on_success)
 
     def on_power_off(self, on_success=None):
-        self.log("$ off", level="cmd")
-
-        def completed(result):
-            rc, out, err = result
-            if rc == 0:
-                self.is_off = True
-                self.set_status(self.tr("status.backlight_off"))
-                self.update_power_button()
-                if on_success:
-                    on_success()
-            else:
-                self.set_status(format_cli_error(rc, out, err), level="error")
-
+        self.log("xmg-backlightd: SetPower(false)", level="cmd")
         self.run_hardware_task(
-            lambda: run_cmd(["off"]),
-            completed,
+            lambda: self.service_client.set_power(False),
+            lambda result: self._complete_apply(result, on_success),
             task_key="write",
             supersede=True,
         )
@@ -93,7 +142,7 @@ class EffectsMixin:
 
     def schedule_apply(self):
         self.refresh_profile_dirty_state()
-        if self.is_off:
+        if self.is_off or not self._mode_supported():
             return
         self.apply_timer.start()
 
@@ -101,97 +150,31 @@ class EffectsMixin:
         if self.is_off:
             self.on_power_on()
             return
-        v = int(self.b_spin.value())
-        def completed(result):
-            rc, out, err = result
-            if rc == 0:
-                self.set_status(self.tr("status.brightness_set", value=v))
-            else:
-                self.set_status(format_cli_error(rc, out, err), level="error")
-
+        value = int(self.b_spin.value())
         self.run_hardware_task(
-            lambda: run_cmd(
-                ["brightness", str(v)],
-                log_cmd=False,
-                log_stdout=False,
-                log_stderr=False,
-            ),
-            completed,
-            task_key="write",
-            supersede=True,
-        )
-
-    def hard_reset_then(self, args, completed):
-        self.log("$ off / " + " ".join(args), level="cmd")
-        self.run_hardware_task(
-            lambda: run_sequence([["off"], args]),
-            completed,
+            lambda: self.service_client.set_brightness(value),
+            self._complete_apply,
             task_key="write",
             supersede=True,
         )
 
     def apply_static(self, on_success=None):
-        v = int(self.b_spin.value())
-        color_value = self.static_color.currentData() or self.static_color.currentText()
-        display_color = self.static_color.currentText()
-        self.last_static_color = color_value
-        args = ["monocolor", "-b", str(v), "--name", color_value]
-
-        def completed(result):
-            rc, out, err, _failed_index = result
-            if rc == 0:
-                self.set_status(
-                    self.tr(
-                        "status.static_applied",
-                        brightness=v,
-                        color=display_color,
-                    )
-                )
-                if on_success:
-                    on_success()
-            else:
-                self.set_status(
-                    self.tr(
-                        "status.error_generic",
-                        code=rc,
-                        message=(err or out or self.tr("status.unknown_error")),
-                    ),
-                    level="error",
-                )
-
-        self.hard_reset_then(args, completed)
-
-    def build_effect_args(self):
-        commands = build_profile_commands(self.capture_profile_state())
-        return commands[1]
+        self._apply_profile_to_service(on_success=on_success)
 
     def apply_effect(self, on_success=None):
-        args = self.build_effect_args()
-        def completed(result):
-            rc, out, err, _failed_index = result
-            if rc == 0:
-                used_str = " ".join(args[1:])
-                self.set_status(
-                    self.tr("status.effect_applied", details=used_str)
-                )
-                if on_success:
-                    on_success()
-            else:
-                self.set_status(
-                    self.tr(
-                        "status.error_generic",
-                        code=rc,
-                        message=(err or out or self.tr("status.unknown_error")),
-                    ),
-                    level="error",
-                )
+        self._apply_profile_to_service(on_success=on_success)
 
-        self.hard_reset_then(args, completed)
+    def _apply_profile_to_service(self, on_success=None):
+        profile = self.capture_profile_state()
+        self.log("xmg-backlightd: ApplyProfile", level="cmd")
+        self.run_hardware_task(
+            lambda: self.service_client.apply_profile(profile),
+            lambda result: self._complete_apply(result, on_success),
+            task_key="write",
+            supersede=True,
+        )
 
     def apply_current_mode(self, *, allow_when_off=False, on_success=None):
         if self.is_off and not allow_when_off:
             return
-        if self.mode.currentData() == "static":
-            self.apply_static(on_success=on_success)
-        else:
-            self.apply_effect(on_success=on_success)
+        self._apply_profile_to_service(on_success=on_success)

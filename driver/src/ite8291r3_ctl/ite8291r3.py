@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+import os
+
 import usb.core
 import usb.util
 
@@ -58,6 +60,43 @@ class effect_attrs:
 	DIRECTION  = 4
 	REACTIVE   = 4
 	SAVE       = 5
+
+# Generic HID binds to the controller on every stock system and is the only
+# kernel owner this driver may detach; any other owner (e.g. ite_8291) blocks.
+DETACHABLE_KERNEL_DRIVERS = frozenset({"usbhid"})
+SYSFS_USB_DEVICES = "/sys/bus/usb/devices"
+
+class KernelDriverActiveError(PermissionError):
+	"""Raised instead of detaching an interface owned by a non-generic driver."""
+
+def interface_driver_name(dev, interface, root=None):
+	"""Return the kernel driver bound to an interface, read from sysfs."""
+	ports = getattr(dev, "port_numbers", None)
+	if not ports:
+		return None
+	device_dir = os.path.join(
+		root or SYSFS_USB_DEVICES,
+		f"{dev.bus}-{'.'.join(map(str, ports))}",
+	)
+	try:
+		with open(os.path.join(device_dir, "bConfigurationValue"), encoding="ascii") as handle:
+			configuration = handle.read().strip() or "1"
+	except OSError:
+		configuration = "1"
+	driver_link = f"{device_dir}:{configuration}.{interface}/driver"
+	if not os.path.lexists(driver_link):
+		return None
+	return os.path.basename(os.path.realpath(driver_link))
+
+def kernel_owned_interfaces(dev):
+	owners = []
+	for interface in (0, 1):
+		try:
+			if dev.is_kernel_driver_active(interface):
+				owners.append(interface)
+		except (NotImplementedError, AttributeError):
+			continue
+	return tuple(owners)
 
 def effect(effect_id, args=None):
 
@@ -302,6 +341,10 @@ class ite8291r3:
 			self.__set_row_index(row)
 			self.__send_data(bytearray(arr[row]))
 
+	def close(self):
+		"""Release all libusb resources owned by this handle."""
+		usb.util.dispose_resources(self.usb_dev)
+
 def is_supported_revision(vendor_id, product_id, revision):
 	revisions = SUPPORTED_DEVICES.get((vendor_id, product_id))
 	return revisions is not None and revision in revisions
@@ -326,8 +369,19 @@ def get(loc=None, traffic_callback=None):
 			f"revision {dev.bcdDevice:04x}"
 		)
 
-	if dev.is_kernel_driver_active(1):
-		dev.detach_kernel_driver(1)
+	owners = kernel_owned_interfaces(dev)
+	drivers = {interface: interface_driver_name(dev, interface) for interface in owners}
+	blocking = [
+		f"{interface} ({drivers[interface] or 'unknown driver'})"
+		for interface in owners
+		if drivers[interface] not in DETACHABLE_KERNEL_DRIVERS
+	]
+	if blocking:
+		raise KernelDriverActiveError(
+			f"kernel driver owns USB interface(s) {', '.join(blocking)}; refusing to detach"
+		)
+	for interface in owners:
+		dev.detach_kernel_driver(interface)
 
 	cfg = dev.get_active_configuration()
 

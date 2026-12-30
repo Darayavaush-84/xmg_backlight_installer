@@ -21,10 +21,10 @@ from .effects_mixin import EffectsMixin
 from .export_mixin import ExportMixin
 from .language_mixin import LanguageMixin
 from .profile_mixin import ProfileMixin
+from .service_client import ServiceClient
 from .services import (
-    automation_service_status,
     is_autostart_enabled,
-    reconcile_automation_service,
+    reconcile_backlight_service,
 )
 from .storage import (
     StorageFormatError,
@@ -98,6 +98,9 @@ class Main(
         self._hardware_tasks = set()
         self._hardware_generations = {}
         self._hardware_shutdown = False
+        self._last_sync_ts = 0.0
+        self.backend_capabilities = {}
+        self.service_client = ServiceClient()
         self.profile_store = ensure_profile_store()
         self.active_profile_name = self.profile_store["active"]
         self.profile_data = dict(self.profile_store["profiles"][self.active_profile_name])
@@ -112,19 +115,13 @@ class Main(
             self.settings.get("power_monitor_enabled", False)
         )
         self._automation_reconcile_error = ""
-        if self.resume_enabled or self.power_monitor_enabled:
-            automation_ok, automation_status = reconcile_automation_service(
-                self.settings
-            )
-            if not automation_ok:
-                self._automation_reconcile_error = automation_status
-        else:
-            _, automation_status = automation_service_status()
+        automation_ok, automation_status = reconcile_backlight_service()
+        if not automation_ok:
+            self._automation_reconcile_error = automation_status
         self.resume_status = automation_status
         self.power_monitor_status = automation_status
         self.profile_watcher = QtCore.QFileSystemWatcher(self)
         self.profile_watcher.fileChanged.connect(self.on_profile_file_changed)
-        self.profile_watcher.directoryChanged.connect(self.on_profile_directory_changed)
         self.watch_profile_paths()
         if self.profile_data:
             self.last_brightness = clamp_int(
@@ -184,6 +181,9 @@ class Main(
         top_row = QtWidgets.QHBoxLayout()
         top_row.setSpacing(10)
         top_row.addStretch(1)
+        self.redetect_button = QtWidgets.QPushButton(self.tr("buttons.redetect"))
+        self.redetect_button.setObjectName("pillButton")
+        top_row.addWidget(self.redetect_button)
         self.github_button = QtWidgets.QPushButton(self.tr("buttons.github"))
         self.github_button.setObjectName("pillButton")
         top_row.addWidget(self.github_button)
@@ -564,6 +564,7 @@ class Main(
         self.log_window.hide()
 
         self.github_button.clicked.connect(self.on_github_clicked)
+        self.redetect_button.clicked.connect(self.redetect_backend)
         self.export_logs_button.clicked.connect(self.on_export_logs_clicked)
         self.log_toggle_button.toggled.connect(self.on_log_toggle_toggled)
         self.log_close_button.clicked.connect(self.on_log_close_clicked)
@@ -628,13 +629,9 @@ class Main(
         self.refresh_profile_combo()
         self.refresh_power_profile_combos()
 
-        if self.profile_data:
-            self.restore_profile_after_startup()
-
         self.tray_icon = None
         self._tray_close_hint_shown = False
         self._quitting = False
-        self._last_sync_ts = 0.0
         self.setup_tray_icon(enable_tray=enable_tray)
 
 def main():

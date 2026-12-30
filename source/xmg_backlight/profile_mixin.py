@@ -6,12 +6,11 @@ from copy import deepcopy
 from PySide6 import QtCore, QtWidgets
 
 from .capabilities import DIRECTIONS, DYNAMIC_COLORS, EFFECTS, STATIC_COLORS
-from .constants import CONFIG_DIR, DEFAULT_PROFILE_STATE, STATE_PATH
+from .constants import DEFAULT_PROFILE_STATE, STATE_PATH
 from .profile_logic import delete_profile, rename_profile
 from .storage import (
     ProfileConflictError,
     StorageFormatError,
-    ensure_config_dir,
     load_profile_store,
     write_profile_and_settings,
     write_profile_store,
@@ -161,7 +160,9 @@ class ProfileMixin:
         )
         self.btn_profile_save.setText(label)
         if hasattr(self, "apply_button"):
-            self.apply_button.setEnabled(self._profile_dirty)
+            self.apply_button.setEnabled(
+                self._profile_dirty and self._mode_supported()
+            )
 
     def set_profile_dirty(self, dirty):
         dirty = bool(dirty)
@@ -517,22 +518,17 @@ class ProfileMixin:
         return True
 
     def watch_profile_paths(self):
-        files = list(self.profile_watcher.files())
-        for path in files:
+        # Atomic saves replace STATE_PATH with a new inode, so Qt drops the old
+        # file watch after emitting fileChanged. Re-arm only that exact file.
+        # Watching CONFIG_DIR would also observe our lock files and permission
+        # maintenance, creating a self-sustaining directoryChanged event loop.
+        watched_files = set(self.profile_watcher.files())
+        for path in watched_files - {STATE_PATH}:
             self.profile_watcher.removePath(path)
-        dirs = list(self.profile_watcher.directories())
-        for path in dirs:
+        for path in list(self.profile_watcher.directories()):
             self.profile_watcher.removePath(path)
-
-        ensure_config_dir()
-        targets = []
-        if os.path.isdir(CONFIG_DIR):
-            targets.append(CONFIG_DIR)
-        if os.path.isfile(STATE_PATH):
-            targets.append(STATE_PATH)
-
-        for target in targets:
-            self.profile_watcher.addPath(target)
+        if os.path.isfile(STATE_PATH) and STATE_PATH not in watched_files:
+            self.profile_watcher.addPath(STATE_PATH)
 
     def reload_profile_store_from_disk(self, announce=True):
         self.profile_store = load_profile_store()
@@ -569,31 +565,3 @@ class ProfileMixin:
                 self.tr("status.profiles_reload_failed", error=str(exc)),
                 level="error",
             )
-
-    def on_profile_directory_changed(self, path):
-        if path != CONFIG_DIR:
-            return
-        if self._ignore_profile_events:
-            self.watch_profile_paths()
-            return
-        self.watch_profile_paths()
-        if os.path.isfile(STATE_PATH):
-            try:
-                disk_store = load_profile_store()
-                if disk_store.get("revision") == self.profile_store.get("revision"):
-                    return
-                self.refresh_profile_dirty_state()
-                if self._profile_dirty:
-                    self._external_profile_change_pending = True
-                    self.set_status(
-                        self.tr("status.profiles_reload_failed", error="external changes pending"),
-                        level="error",
-                    )
-                    return
-                self.reload_profile_store_from_disk(announce=True)
-                self.set_status(self.tr("status.profiles_updated"))
-            except (OSError, StorageFormatError) as exc:
-                self.set_status(
-                    self.tr("status.profiles_reload_failed", error=str(exc)),
-                    level="error",
-                )

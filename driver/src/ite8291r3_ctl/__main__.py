@@ -370,7 +370,7 @@ def main():
 	if not query_devices_only:
 		try:
 			handle = ite8291r3.get(args.device, traffic_callback)
-		except (FileNotFoundError, ValueError) as e:
+		except (FileNotFoundError, ValueError, PermissionError) as e:
 			print(f"device handle could not be acquired: {e}")
 			return 1
 

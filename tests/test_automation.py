@@ -56,6 +56,25 @@ class AutomationControllerTests(unittest.TestCase):
         self.assertFalse(controller.on_prepare_for_sleep(False))
         self.assertFalse(any(event[0] == "apply" for event in self.events))
 
+    def test_service_startup_restores_active_profile_once(self):
+        controller = self.build({"power_monitor_enabled": False})
+        self.assertTrue(controller.on_service_startup())
+        self.assertEqual(
+            [event for event in self.events if event[0] == "apply"],
+            [("apply", 40)],
+        )
+
+    def test_service_startup_never_overrides_power_automation(self):
+        controller = self.build(
+            {"power_monitor_enabled": True, "ac_profile": "", "battery_profile": ""}
+        )
+        self.assertFalse(controller.on_service_startup())
+        self.assertFalse(any(event[0] == "apply" for event in self.events))
+        self.assertIn(
+            ("log", "Service startup restore is delegated to power automation"),
+            self.events,
+        )
+
     def test_first_known_power_state_applies_assigned_profile(self):
         controller = self.build(
             {"power_monitor_enabled": True, "ac_profile": "AC", "battery_profile": "BAT"}

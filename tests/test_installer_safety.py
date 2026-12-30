@@ -35,7 +35,7 @@ import install as installer
 class ArtifactManifestTests(unittest.TestCase):
     def test_repository_manifest_and_wheels_validate(self):
         manifest = load_and_validate_manifest(Path("vendor/manifest.json"))
-        self.assertEqual(manifest.driver_version, "0.4.post1")
+        self.assertEqual(manifest.driver_version, "0.4.post2")
         self.assertEqual(len(manifest.artifacts), 2)
 
     def test_tampered_artifact_is_rejected(self):
@@ -141,9 +141,10 @@ class InstallerCliTests(unittest.TestCase):
                 with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
                     installer.parse_args(arguments)
 
-    def test_all_users_requires_explicit_user_data_purge(self):
-        with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
-            installer.parse_args(["--uninstall", "--all-users"])
+    def test_all_users_can_remove_integrations_without_purging_profiles(self):
+        arguments = installer.parse_args(["--uninstall", "--all-users"])
+        self.assertTrue(arguments.all_users)
+        self.assertFalse(arguments.purge_user_data)
 
     def test_update_check_option_is_rejected_for_uninstall(self):
         with redirect_stderr(StringIO()), self.assertRaises(SystemExit):
@@ -219,6 +220,354 @@ class UninstallPreflightTests(unittest.TestCase):
             self.assertTrue(share.exists())
             self.assertTrue(venv.exists())
             self.assertTrue(manifest_path.exists())
+
+
+class UserIntegrationCleanupTests(unittest.TestCase):
+    def _entry(self, home):
+        return SimpleNamespace(
+            pw_uid=os.getuid(),
+            pw_name="test-user",
+            pw_dir=str(home),
+        )
+
+    def test_running_managed_service_is_disabled_and_stopped_for_exact_user(self):
+        entry = self._entry(Path("/home/test-user"))
+        with mock.patch.object(
+            installer,
+            "_managed_user_services",
+            return_value=("xmg-backlight.service",),
+        ), mock.patch.object(
+            installer, "_user_manager_available", return_value=True
+        ), mock.patch.object(
+            installer, "run", return_value=(0, "", "")
+        ) as run:
+            connected = installer._stop_user_services([entry])
+
+        self.assertEqual(connected, (entry,))
+        run.assert_called_once_with(
+            [
+                "systemctl",
+                "--user",
+                "--machine=test-user@.host",
+                "disable",
+                "--now",
+                "xmg-backlight.service",
+            ],
+            check=False,
+            timeout=30,
+        )
+
+    def test_upgrade_pauses_and_resumes_only_the_running_coordinator(self):
+        entry = self._entry(Path("/home/test-user"))
+        calls = []
+
+        def systemctl(_entry, arguments):
+            calls.append(arguments)
+            if arguments[0] == "is-active":
+                return 0, "active", ""
+            return 0, "", ""
+
+        with mock.patch.object(
+            installer, "_invoking_desktop_user", return_value=entry
+        ), mock.patch.object(
+            installer, "_user_manager_available", return_value=True
+        ), mock.patch.object(
+            installer,
+            "_managed_user_services",
+            return_value=("xmg-backlight.service",),
+        ), mock.patch.object(
+            installer, "_systemctl_for_user", side_effect=systemctl
+        ):
+            paused = installer._pause_running_backlight_service_for_upgrade()
+            installer._resume_backlight_services_after_upgrade(paused)
+
+        self.assertEqual(paused, (entry,))
+        self.assertEqual(
+            calls,
+            [
+                ["is-active", "xmg-backlight.service"],
+                ["stop", "xmg-backlight.service"],
+                ["daemon-reload"],
+                ["start", "xmg-backlight.service"],
+            ],
+        )
+
+    def test_upgrade_leaves_an_inactive_coordinator_inactive(self):
+        entry = self._entry(Path("/home/test-user"))
+        with mock.patch.object(
+            installer, "_invoking_desktop_user", return_value=entry
+        ), mock.patch.object(
+            installer, "_user_manager_available", return_value=True
+        ), mock.patch.object(
+            installer,
+            "_managed_user_services",
+            return_value=("xmg-backlight.service",),
+        ), mock.patch.object(
+            installer,
+            "_systemctl_for_user",
+            return_value=(3, "inactive", ""),
+        ) as systemctl:
+            paused = installer._pause_running_backlight_service_for_upgrade()
+
+        self.assertEqual(paused, ())
+        systemctl.assert_called_once_with(
+            entry, ["is-active", "xmg-backlight.service"]
+        )
+
+    def test_unreachable_user_manager_is_not_started_during_cleanup(self):
+        entry = self._entry(Path("/home/test-user"))
+        with mock.patch.object(
+            installer,
+            "_managed_user_services",
+            return_value=("xmg-backlight.service",),
+        ), mock.patch.object(
+            installer, "_user_manager_available", return_value=False
+        ), mock.patch.object(installer, "run") as run:
+            connected = installer._stop_user_services([entry])
+        self.assertEqual(connected, ())
+        run.assert_not_called()
+
+    def test_service_stop_failure_aborts_cleanup(self):
+        entry = self._entry(Path("/home/test-user"))
+        with mock.patch.object(
+            installer,
+            "_managed_user_services",
+            return_value=("xmg-backlight.service",),
+        ), mock.patch.object(
+            installer, "_user_manager_available", return_value=True
+        ), mock.patch.object(
+            installer, "run", return_value=(4, "", "connection failed")
+        ):
+            with self.assertRaisesRegex(
+                installer.InstallerError, "connection failed"
+            ):
+                installer._stop_user_services([entry])
+
+    def test_managed_units_links_and_autostart_are_removed_but_data_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            entry = self._entry(home)
+            systemd_dir = home / ".config" / "systemd" / "user"
+            wants = systemd_dir / "default.target.wants"
+            wants.mkdir(parents=True)
+            unit = systemd_dir / "xmg-backlight.service"
+            unit.write_text(
+                "[Service]\nExecStart=/managed/python -m xmg_backlight.service\n",
+                encoding="utf-8",
+            )
+            link = wants / unit.name
+            link.symlink_to(Path("..") / unit.name)
+            autostart = home / ".config" / "autostart"
+            autostart.mkdir(parents=True)
+            desktop = autostart / "keyboard-backlight-restore.desktop"
+            desktop.write_text(
+                "Exec=/managed/python -m xmg_backlight.app\n", encoding="utf-8"
+            )
+            config = home / ".config" / "backlight-linux"
+            config.mkdir()
+            (config / "state.json").write_text("{}", encoding="utf-8")
+
+            installer._remove_user_integrations(selected=[entry])
+
+            self.assertFalse(unit.exists())
+            self.assertFalse(link.exists())
+            self.assertFalse(desktop.exists())
+            self.assertTrue((config / "state.json").is_file())
+
+    def test_unowned_same_name_unit_is_preserved_and_never_stopped(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            entry = self._entry(home)
+            systemd_dir = home / ".config" / "systemd" / "user"
+            systemd_dir.mkdir(parents=True)
+            unit = systemd_dir / "xmg-backlight.service"
+            unit.write_text(
+                "[Service]\nExecStart=/another/program\n", encoding="utf-8"
+            )
+            self.assertEqual(installer._managed_user_services(entry), ())
+            with mock.patch.object(installer, "run") as run:
+                installer._stop_user_services([entry])
+            run.assert_not_called()
+            installer._remove_user_integrations(selected=[entry])
+            self.assertTrue(unit.is_file())
+
+    def test_legacy_units_are_recognized_by_their_exact_module(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            entry = self._entry(home)
+            systemd_dir = home / ".config" / "systemd" / "user"
+            systemd_dir.mkdir(parents=True)
+            expected = {
+                "keyboard-backlight-automation.service": (
+                    "xmg_backlight.automation_daemon"
+                ),
+                "keyboard-backlight-resume.service": (
+                    "xmg_backlight.restore_profile"
+                ),
+                "keyboard-backlight-power-monitor.service": (
+                    "xmg_backlight.power_state_monitor"
+                ),
+            }
+            for name, module in expected.items():
+                (systemd_dir / name).write_text(
+                    f"ExecStart=/managed/python -m {module}\n",
+                    encoding="utf-8",
+                )
+            self.assertEqual(
+                set(installer._managed_user_services(entry)), set(expected)
+            )
+
+    def test_unowned_enablement_link_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            entry = self._entry(home)
+            systemd_dir = home / ".config" / "systemd" / "user"
+            wants = systemd_dir / "default.target.wants"
+            wants.mkdir(parents=True)
+            unit = systemd_dir / "xmg-backlight.service"
+            unit.write_text("ExecStart=/another/program\n", encoding="utf-8")
+            link = wants / unit.name
+            link.symlink_to(Path("..") / unit.name)
+            installer._remove_user_integrations(selected=[entry])
+            self.assertTrue(unit.is_file())
+            self.assertTrue(link.is_symlink())
+
+
+class InstallerMetadataCleanupTests(unittest.TestCase):
+    def test_full_purge_removes_known_state_and_log_directories(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            log_dir = root / "log"
+            state.mkdir(mode=0o700)
+            log_dir.mkdir(mode=0o700)
+            log_file = log_dir / "installer.log"
+            log_file.write_text("managed log", encoding="utf-8")
+            with mock.patch.multiple(
+                installer,
+                STATE_DIR=state,
+                LOG_DIR=log_dir,
+                INSTALLER_LOG_PATH=log_file,
+            ):
+                retained = installer._purge_installer_metadata()
+            self.assertEqual(retained, ())
+            self.assertFalse(state.exists())
+            self.assertFalse(log_dir.exists())
+
+    def test_unknown_log_content_is_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state = root / "state"
+            log_dir = root / "log"
+            state.mkdir(mode=0o700)
+            log_dir.mkdir(mode=0o700)
+            log_file = log_dir / "installer.log"
+            log_file.write_text("managed log", encoding="utf-8")
+            unknown = log_dir / "user-file"
+            unknown.write_text("preserve", encoding="utf-8")
+            with mock.patch.multiple(
+                installer,
+                STATE_DIR=state,
+                LOG_DIR=log_dir,
+                INSTALLER_LOG_PATH=log_file,
+            ):
+                retained = installer._purge_installer_metadata()
+            self.assertEqual(retained, (str(log_dir),))
+            self.assertTrue(log_file.is_file())
+            self.assertTrue(unknown.is_file())
+
+
+class FullUninstallTests(unittest.TestCase):
+    def test_full_purge_removes_every_managed_artifact_and_user_data(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wrapper = root / "xmg-backlight"
+            driver_wrapper = root / "ite8291r3-ctl"
+            desktop = root / "app.desktop"
+            rule = root / "rule.rules"
+            share = root / "share"
+            venv = root / "venv"
+            state = root / "installer-state"
+            manifest_path = state / "install-manifest.json"
+            log_dir = root / "log"
+            log_file = log_dir / "installer.log"
+            state.mkdir()
+            install_id = "full-purge-test"
+            for path in (wrapper, driver_wrapper, desktop, rule):
+                path.write_text(f"managed:{path.name}", encoding="utf-8")
+            for path in (share, venv):
+                path.mkdir()
+                (path / ".xmg-backlight-owner.json").write_text(
+                    json.dumps({"install_id": install_id}), encoding="utf-8"
+                )
+                (path / "payload").write_text("managed", encoding="utf-8")
+            manifest = {
+                "schema": 1,
+                "install_id": install_id,
+                "directories": [str(venv), str(share)],
+                "directory_hashes": {
+                    str(venv): sha256_directory(venv),
+                    str(share): sha256_directory(share),
+                },
+                "files": {
+                    str(path): sha256_file(path)
+                    for path in (wrapper, driver_wrapper, desktop, rule)
+                },
+            }
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            home = root / "home"
+            systemd_dir = home / ".config" / "systemd" / "user"
+            wants = systemd_dir / "default.target.wants"
+            wants.mkdir(parents=True)
+            unit = systemd_dir / "xmg-backlight.service"
+            unit.write_text(
+                "ExecStart=/managed/python -m xmg_backlight.service\n",
+                encoding="utf-8",
+            )
+            (wants / unit.name).symlink_to(Path("..") / unit.name)
+            config = home / ".config" / "backlight-linux"
+            config.mkdir()
+            (config / "state.json").write_text("{}", encoding="utf-8")
+            entry = SimpleNamespace(
+                pw_uid=os.getuid(), pw_name="test-user", pw_dir=str(home)
+            )
+
+            replacements = {
+                "WRAPPER_PATH": wrapper,
+                "DRIVER_WRAPPER_PATH": driver_wrapper,
+                "DESKTOP_PATH": desktop,
+                "UDEV_RULE_PATH": rule,
+                "SHARE_DIR": share,
+                "VENV_DIR": venv,
+                "STATE_DIR": state,
+                "MANIFEST_PATH": manifest_path,
+                "LOG_DIR": log_dir,
+                "INSTALLER_LOG_PATH": log_file,
+            }
+            with mock.patch.multiple(installer, **replacements), mock.patch.object(
+                installer, "require_supported_root_python"
+            ), mock.patch.object(
+                installer, "ensure_state_directory"
+            ), mock.patch.object(
+                installer, "_select_user_entries", return_value=[entry]
+            ), mock.patch.object(
+                installer, "_user_manager_available", return_value=False
+            ), mock.patch.object(
+                installer, "close_running_gui"
+            ), mock.patch.object(installer.shutil, "which", return_value=None):
+                installer.uninstall(
+                    purge=True,
+                    purge_user_data=True,
+                    all_users=False,
+                )
+
+            for path in (wrapper, driver_wrapper, desktop, rule, share, venv):
+                self.assertFalse(path.exists(), str(path))
+            self.assertFalse(unit.exists())
+            self.assertFalse(config.exists())
+            self.assertFalse(state.exists())
+            self.assertFalse(log_dir.exists())
 
 
 class LegacyAdoptionTests(unittest.TestCase):

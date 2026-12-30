@@ -54,6 +54,15 @@ class AutomationController:
             return False
         return self._apply_active("Resume from sleep")
 
+    def on_service_startup(self) -> bool:
+        settings = self._settings_loader()
+        if settings.get("power_monitor_enabled", False):
+            self._logger(
+                "Service startup restore is delegated to power automation"
+            )
+            return False
+        return self._apply_active("Service startup")
+
     def on_power_state(self, on_ac: bool) -> bool:
         on_ac = bool(on_ac)
         changed = self._last_on_ac is None or self._last_on_ac != on_ac

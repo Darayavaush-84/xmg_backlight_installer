@@ -4,7 +4,7 @@ This package is derived from upstream
 [`pobrn/ite8291r3-ctl`](https://github.com/pobrn/ite8291r3-ctl) 0.4 and remains
 licensed under GPL-2.0-only.
 
-The downstream `0.4.post1` release is the versioned userspace driver shipped by
+The downstream `0.4.post2` release is the versioned userspace driver shipped by
 XMG Backlight Management. It keeps the driver separate from the GPLv3 GUI and
 adds explicit device/revision validation required by the installer.
 
@@ -26,6 +26,9 @@ An unknown product or revision is rejected before any USB command is sent.
 - Preserved upstream traffic callbacks and fixed screen-mode throttling.
 - Tightened RGB, subcommand, device, and revision validation.
 - Restricted wheel contents to the `ite8291r3_ctl` package and its GPLv2 license.
+- Detaches only the generic `usbhid` binding; refuses access when any other
+  kernel driver (such as `ite_8291`) owns either USB interface.
+- Disposes libusb resources explicitly when used as a library.
 
 ## Runtime
 
@@ -40,10 +43,11 @@ not part of its runtime installation.
 The system installer grants the active local session device access with
 `TAG+="uaccess"` in `/etc/udev/rules.d/70-xmg-backlight.rules`.
 
-The userspace driver takes direct ownership of USB interface 1 and detaches an
-active kernel driver from that interface. It therefore cannot safely coexist
-with the `ite_8291` RGB module from `tuxedo-drivers`; selecting and managing a
-single owner remains required.
+The userspace driver requires exclusive access. The generic `usbhid` driver
+binds to the controller's HID interface on every stock system; the driver
+detaches only that binding, as upstream does. If `ite_8291` or any other kernel
+driver owns either interface, opening the device fails with a clear error and
+nothing is detached; XMG Backlight selects TCC or the kernel backend instead.
 
 ## Commands
 

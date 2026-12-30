@@ -5,8 +5,8 @@ import time
 from PySide6 import QtCore
 
 from .async_tasks import submit_task
-from .commands import parse_keyboard_state
-from .driver import format_cli_error, run_cmd
+from .service_client import ServiceClientError
+
 
 class DeviceMixin:
     def showEvent(self, event):
@@ -27,28 +27,14 @@ class DeviceMixin:
 
     def sync_state_from_device(self):
         self.run_hardware_task(
-            lambda: run_cmd(
-                ["query", "--brightness", "--state"],
-                log_cmd=False,
-                log_stdout=False,
-                log_stderr=False,
-            ),
+            self.service_client.get_state,
             self._on_state_sync_completed,
             task_key="sync",
             supersede=True,
         )
 
-    def _on_state_sync_completed(self, result):
-        rc, out, err = result
-        if rc != 0:
-            message = format_cli_error(rc, out, err)
-            self.set_status(message, level="error")
-            return
-
-        parsed = parse_keyboard_state(out)
-        brightness = parsed.brightness
-        state = parsed.power
-
+    def _on_state_sync_completed(self, state):
+        brightness = state.brightness
         if brightness is not None:
             prev_suppress = self._suppress
             self._suppress = True
@@ -57,22 +43,16 @@ class DeviceMixin:
                 self.b_spin.setValue(brightness)
             finally:
                 self._suppress = prev_suppress
-
-        if state == "off" or (brightness is not None and brightness == 0):
-            self.is_off = True
-        elif state == "on":
-            self.is_off = False
+        if state.power is not None:
+            self.is_off = not state.power
         self.update_power_button()
         parts = []
-        if state:
-            parts.append(f"state={state}")
+        if state.power is not None:
+            parts.append(f"state={'on' if state.power else 'off'}")
         if brightness is not None:
             parts.append(f"brightness={brightness}")
         suffix = ", ".join(parts) if parts else self.tr("log.unknown_state")
         self.log(self.tr("log.synced_device_state", details=suffix))
-
-    def run_cli(self, args, **kwargs):
-        return run_cmd(args, log_cb=self.log, **kwargs)
 
     def run_hardware_task(
         self,
@@ -134,29 +114,39 @@ class DeviceMixin:
         self._hardware_tasks.clear()
 
     def detect_device(self):
-        self.log("$ query --devices", level="cmd")
+        self.log("xmg-backlightd: GetBackendStatus", level="cmd")
         self.run_hardware_task(
-            lambda: run_cmd(["query", "--devices"]),
+            self.service_client.get_backend_status,
             self._on_device_detection_completed,
             task_key="detect",
             supersede=True,
         )
 
-    def _on_device_detection_completed(self, result):
-        rc, out, err = result
-        if rc == 0 and (out or "").strip():
-            self.hardware_detected = True
-            msg = (out or "").strip() or self.tr("status.device_detected")
-            self.hardware_label.setText(msg)
-            self.set_status(msg)
+    def redetect_backend(self):
+        self.log("xmg-backlightd: RedetectBackend", level="cmd")
+        self.run_hardware_task(
+            self.service_client.redetect_backend,
+            self._on_device_detection_completed,
+            task_key="detect",
+            supersede=True,
+        )
+
+    def _on_device_detection_completed(self, status):
+        backend = str(status.get("backend") or "unavailable")
+        self.active_backend = backend
+        reason = str(status.get("reason") or "")
+        self.backend_capabilities = dict(status.get("capabilities") or {})
+        self.hardware_detected = backend not in {"blocked", "unavailable"}
+        if self.hardware_detected:
+            label = f"{backend.upper()} — {reason}"
+            self.hardware_label.setText(label)
+            self.set_status(label)
+            self.update_panels()
             self.sync_initial_state()
         else:
-            self.hardware_detected = False
-            self.hardware_label.setText(self.tr("hero.hardware_unknown"))
-            if rc == 0:
-                self.set_status(self.tr("hero.hardware_unknown"))
-            else:
-                self.set_status(format_cli_error(rc, out, err))
+            self.hardware_label.setText(reason or self.tr("hero.hardware_unknown"))
+            self.set_status(reason or self.tr("hero.hardware_unknown"), level="error")
+            self.update_panels()
 
     def sync_initial_state(self):
         self.sync_state_from_device()

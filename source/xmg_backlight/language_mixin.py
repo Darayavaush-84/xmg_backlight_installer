@@ -89,6 +89,7 @@ class LanguageMixin:
         if not getattr(self, "hardware_detected", False):
             self.hardware_label.setText(self.tr("hero.hardware_unknown"))
         self.github_button.setText(self.tr("buttons.github"))
+        self.redetect_button.setText(self.tr("buttons.redetect"))
         self.export_logs_button.setText(self.tr("buttons.export_logs"))
         self.log_toggle_button.setText(
             self.tr("buttons.hide_activity_log")

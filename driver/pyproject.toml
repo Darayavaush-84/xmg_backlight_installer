@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ite8291r3-ctl"
-version = "0.4.post1"
+version = "0.4.post2"
 description = "ITE 8291 (rev 0.03) userspace driver - XMG Backlight bundled fork"
 readme = "README.md"
 requires-python = ">=3.10"

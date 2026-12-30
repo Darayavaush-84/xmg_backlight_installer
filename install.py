@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Transactional installer for XMG Backlight Management 2.5.0-rc1."""
+"""Transactional installer for XMG Backlight Management 2.6.0-rc5."""
 
 from __future__ import annotations
 
@@ -41,7 +41,7 @@ from installer_lib.udev import format_udev_rule, rule_grants_world_write
 from installer_lib.versioning import is_newer_version
 
 APP_NAME = "XMG Backlight Management"
-APP_VERSION = "2.5.0-rc1"
+APP_VERSION = "2.6.0-rc5"
 GUI_DEPENDENCY = "PySide6==6.11.0"
 MINIMUM_PYTHON = (3, 10)
 GUI_CLOSE_TIMEOUT_SECONDS = 20.0
@@ -77,6 +77,30 @@ SUPPORTED_DEVICE_IDS = (
     ("048d", "6006"),
     ("048d", "600b"),
     ("048d", "ce00"),
+)
+
+USER_SERVICE_NAMES = (
+    "xmg-backlight.service",
+    "keyboard-backlight-automation.service",
+    "keyboard-backlight-resume.service",
+    "keyboard-backlight-power-monitor.service",
+)
+USER_SERVICE_MODULES = {
+    "xmg-backlight.service": ("xmg_backlight.service",),
+    "keyboard-backlight-automation.service": (
+        "xmg_backlight.automation_daemon",
+    ),
+    "keyboard-backlight-resume.service": ("xmg_backlight.restore_profile",),
+    "keyboard-backlight-power-monitor.service": (
+        "xmg_backlight.power_state_monitor",
+    ),
+}
+USER_SERVICE_TARGETS = (
+    "default.target.wants",
+    "sleep.target.wants",
+    "suspend.target.wants",
+    "hibernate.target.wants",
+    "hybrid-sleep.target.wants",
 )
 
 
@@ -477,8 +501,8 @@ def _create_staged_share(stage_python: Path, install_id: str) -> Path:
                 stage_python,
                 "-c",
                 (
-                    "import xmg_backlight.app, xmg_backlight.automation_daemon, "
-                    "xmg_backlight.restore_profile; "
+                    "import xmg_backlight.app, xmg_backlight.service, "
+                    "xmg_backlight.service_client; "
                     "print('application imports valid')"
                 ),
             ],
@@ -733,6 +757,7 @@ def install(*, skip_update_check: bool) -> None:
 
         udev_available = bool(shutil.which("udevadm"))
         close_running_gui()
+        paused_services = _pause_running_backlight_service_for_upgrade()
         try:
             with FilesystemTransaction(STATE_DIR) as transaction:
                 transaction.replace_directory(stage_venv, VENV_DIR)
@@ -785,7 +810,14 @@ def install(*, skip_update_check: bool) -> None:
                     timeout=30,
                 )
                 run(["udevadm", "trigger"], check=False, timeout=60)
+            try:
+                _resume_backlight_services_after_upgrade(paused_services)
+            except InstallerError as resume_exc:
+                raise InstallerError(
+                    f"{resume_exc} The filesystem update was rolled back."
+                ) from resume_exc
             raise
+        _resume_backlight_services_after_upgrade(paused_services)
         log(
             f"Installation completed: app {APP_VERSION}, bundled driver "
             f"{artifacts.driver_version}, dedicated venv {VENV_DIR}."
@@ -817,7 +849,7 @@ def _select_user_entries(*, purge_data: bool, all_users: bool):
         if not all_users and entry.pw_name != sudo_user:
             continue
         selected.append(entry)
-    if purge_data and not selected:
+    if not selected:
         raise InstallerError(
             "Cannot identify the invoking desktop user. "
             "Use sudo from that account or pass --all-users explicitly."
@@ -825,33 +857,154 @@ def _select_user_entries(*, purge_data: bool, all_users: bool):
     return selected
 
 
-def _remove_user_integrations(*, selected, purge_data: bool) -> None:
-    service_names = (
-        "keyboard-backlight-automation.service",
-        "keyboard-backlight-resume.service",
-        "keyboard-backlight-power-monitor.service",
+def _managed_user_services(entry) -> tuple[str, ...]:
+    systemd_dir = Path(entry.pw_dir) / ".config" / "systemd" / "user"
+    if not _safe_user_directory(systemd_dir, entry.pw_uid):
+        return ()
+    managed = []
+    for name in USER_SERVICE_NAMES:
+        path = systemd_dir / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        content = path.read_text(encoding="utf-8", errors="ignore")
+        if _is_managed_user_service(name, content):
+            managed.append(name)
+    return tuple(managed)
+
+
+def _is_managed_user_service(name: str, content: str) -> bool:
+    return any(
+        f"-m {module}" in content
+        for module in USER_SERVICE_MODULES.get(name, ())
     )
+
+
+def _user_manager_available(entry) -> bool:
+    runtime_dir = Path("/run/user") / str(entry.pw_uid)
+    bus_path = runtime_dir / "bus"
+    try:
+        runtime_stat = runtime_dir.lstat()
+        bus_stat = bus_path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISDIR(runtime_stat.st_mode)
+        and not stat.S_ISLNK(runtime_stat.st_mode)
+        and runtime_stat.st_uid == entry.pw_uid
+        and stat.S_ISSOCK(bus_stat.st_mode)
+        and bus_stat.st_uid == entry.pw_uid
+    )
+
+
+def _systemctl_for_user(entry, arguments) -> tuple[int, str, str]:
+    return run(
+        [
+            "systemctl",
+            "--user",
+            f"--machine={entry.pw_name}@.host",
+            *arguments,
+        ],
+        check=False,
+        timeout=30,
+    )
+
+
+def _invoking_desktop_user():
+    sudo_user = os.environ.get("SUDO_USER")
+    if not sudo_user:
+        return None
+    try:
+        entry = pwd.getpwnam(sudo_user)
+    except KeyError:
+        return None
+    if entry.pw_uid < 1000:
+        return None
+    return entry
+
+
+def _pause_running_backlight_service_for_upgrade() -> tuple[object, ...]:
+    entry = _invoking_desktop_user()
+    if entry is None or not _user_manager_available(entry):
+        return ()
+    if "xmg-backlight.service" not in _managed_user_services(entry):
+        return ()
+    rc, out, err = _systemctl_for_user(
+        entry, ["is-active", "xmg-backlight.service"]
+    )
+    if rc != 0:
+        if (out or err).strip() in {"inactive", "failed", "unknown"}:
+            return ()
+        raise InstallerError(
+            f"Cannot inspect xmg-backlight.service for {entry.pw_name}: "
+            f"{err or out or f'exit code {rc}'}"
+        )
+    rc, out, err = _systemctl_for_user(
+        entry, ["stop", "xmg-backlight.service"]
+    )
+    if rc != 0:
+        raise InstallerError(
+            f"Cannot pause xmg-backlight.service for {entry.pw_name}: "
+            f"{err or out or f'exit code {rc}'}"
+        )
+    return (entry,)
+
+
+def _resume_backlight_services_after_upgrade(entries) -> None:
+    for entry in entries:
+        rc, out, err = _systemctl_for_user(entry, ["daemon-reload"])
+        if rc == 0:
+            rc, out, err = _systemctl_for_user(
+                entry, ["start", "xmg-backlight.service"]
+            )
+        if rc != 0:
+            raise InstallerError(
+                f"Cannot restart xmg-backlight.service for {entry.pw_name}: "
+                f"{err or out or f'exit code {rc}'}"
+            )
+
+
+def _stop_user_services(selected) -> tuple[object, ...]:
+    connected = []
+    for entry in selected:
+        managed = _managed_user_services(entry)
+        if not managed or not _user_manager_available(entry):
+            continue
+        for name in managed:
+            rc, out, err = _systemctl_for_user(entry, ["disable", "--now", name])
+            if rc != 0:
+                raise InstallerError(
+                    f"Cannot stop user service {name} for {entry.pw_name}: "
+                    f"{err or out or f'exit code {rc}'}"
+                )
+        connected.append(entry)
+    return tuple(connected)
+
+
+def _reload_user_managers(entries) -> None:
+    for entry in entries:
+        rc, out, err = _systemctl_for_user(entry, ["daemon-reload"])
+        if rc != 0:
+            raise InstallerError(
+                f"Cannot reload the user service manager for {entry.pw_name}: "
+                f"{err or out or f'exit code {rc}'}"
+            )
+
+
+def _remove_user_integrations(*, selected) -> None:
     for entry in selected:
         home = Path(entry.pw_dir)
         systemd_dir = home / ".config" / "systemd" / "user"
+        managed_services = set(_managed_user_services(entry))
         if _safe_user_directory(systemd_dir, entry.pw_uid):
-            for name in service_names:
+            for name in managed_services:
                 path = systemd_dir / name
                 if path.is_file() and not path.is_symlink():
-                    content = path.read_text(encoding="utf-8", errors="ignore")
-                    if "xmg_backlight." in content:
-                        path.unlink()
-            for target_name in (
-                "default.target.wants",
-                "sleep.target.wants",
-                "suspend.target.wants",
-                "hibernate.target.wants",
-                "hybrid-sleep.target.wants",
-            ):
+                    path.unlink()
+            for target_name in USER_SERVICE_TARGETS:
                 target_dir = systemd_dir / target_name
                 if not _safe_user_directory(target_dir, entry.pw_uid):
                     continue
-                for name in service_names:
+                for name in managed_services:
                     link = target_dir / name
                     if link.is_symlink():
                         raw_target = Path(os.readlink(link))
@@ -865,12 +1018,66 @@ def _remove_user_integrations(*, selected, purge_data: bool) -> None:
             path = autostart_dir / "keyboard-backlight-restore.desktop"
             if path.is_file() and not path.is_symlink():
                 content = path.read_text(encoding="utf-8", errors="ignore")
-                if "xmg_backlight.app" in content:
+                if "-m xmg_backlight.app" in content:
                     path.unlink()
-        if purge_data:
-            config = home / ".config" / "backlight-linux"
-            if _safe_user_directory(config, entry.pw_uid):
-                shutil.rmtree(config)
+
+
+def _remove_user_data(*, selected) -> None:
+    for entry in selected:
+        config = Path(entry.pw_dir) / ".config" / "backlight-linux"
+        if _safe_user_directory(config, entry.pw_uid):
+            shutil.rmtree(config)
+
+
+def _safe_installer_directory(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISDIR(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o022
+    )
+
+
+def _safe_installer_file(path: Path) -> bool:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (
+        stat.S_ISREG(info.st_mode)
+        and not stat.S_ISLNK(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and not info.st_mode & 0o022
+    )
+
+
+def _purge_installer_metadata() -> tuple[str, ...]:
+    """Remove only known, safely owned installer metadata after a full purge."""
+    retained = []
+    if STATE_DIR.exists():
+        if _safe_installer_directory(STATE_DIR) and not any(STATE_DIR.iterdir()):
+            STATE_DIR.rmdir()
+        else:
+            retained.append(str(STATE_DIR))
+    if LOG_DIR.exists():
+        safe_log_dir = _safe_installer_directory(LOG_DIR)
+        entries = tuple(LOG_DIR.iterdir()) if safe_log_dir else ()
+        if safe_log_dir and not entries:
+            LOG_DIR.rmdir()
+        elif (
+            len(entries) == 1
+            and entries[0] == INSTALLER_LOG_PATH
+            and _safe_installer_file(INSTALLER_LOG_PATH)
+        ):
+            INSTALLER_LOG_PATH.unlink()
+            LOG_DIR.rmdir()
+        else:
+            retained.append(str(LOG_DIR))
+    return tuple(retained)
 
 
 def _preflight_uninstall(
@@ -938,6 +1145,9 @@ def uninstall(*, purge: bool, purge_user_data: bool, all_users: bool) -> None:
         purge_data=purge_user_data,
         all_users=all_users,
     )
+    connected_user_managers = _stop_user_services(selected_users)
+    _remove_user_integrations(selected=selected_users)
+    _reload_user_managers(connected_user_managers)
     remaining_directories = []
     if not purge and VENV_DIR.exists():
         remaining_directories = [str(VENV_DIR)]
@@ -980,10 +1190,8 @@ def uninstall(*, purge: bool, purge_user_data: bool, all_users: bool) -> None:
 
     for path in removed_paths:
         log(f"Removed {path}")
-    _remove_user_integrations(
-        selected=selected_users,
-        purge_data=purge_user_data,
-    )
+    if purge_user_data:
+        _remove_user_data(selected=selected_users)
     if shutil.which("udevadm"):
         run(["udevadm", "control", "--reload"], check=False, timeout=30)
         run(["udevadm", "trigger"], check=False, timeout=60)
@@ -991,6 +1199,15 @@ def uninstall(*, purge: bool, purge_user_data: bool, all_users: bool) -> None:
     if remaining_directories:
         log(f"Dedicated venv retained at {VENV_DIR}")
     log("Uninstallation completed.")
+    if purge:
+        retained_metadata = _purge_installer_metadata()
+        if retained_metadata:
+            print(
+                "[installer] Preserved non-empty or unsafe metadata path(s): "
+                + ", ".join(retained_metadata)
+            )
+        else:
+            print("[installer] Installer state and logs removed.")
 
 
 def parse_args(argv=None):
@@ -1001,7 +1218,10 @@ def parse_args(argv=None):
     parser.add_argument(
         "--purge",
         action="store_true",
-        help="With --uninstall, also remove the dedicated application venv.",
+        help=(
+            "With --uninstall, also remove the dedicated application venv "
+            "and safely owned installer metadata."
+        ),
     )
     parser.add_argument(
         "--purge-user-data",
@@ -1011,14 +1231,15 @@ def parse_args(argv=None):
     parser.add_argument(
         "--all-users",
         action="store_true",
-        help="With --purge-user-data, explicitly include all desktop users.",
+        help=(
+            "Remove managed integrations for every desktop user; with "
+            "--purge-user-data, also remove their profiles and settings."
+        ),
     )
     parser.add_argument("--skip-update-check", action="store_true")
     args = parser.parse_args(argv)
     if (args.purge or args.purge_user_data or args.all_users) and not args.uninstall:
         parser.error("--purge, --purge-user-data and --all-users require --uninstall")
-    if args.all_users and not args.purge_user_data:
-        parser.error("--all-users requires --purge-user-data")
     if args.uninstall and args.skip_update_check:
         parser.error("--skip-update-check is valid only during installation")
     return args

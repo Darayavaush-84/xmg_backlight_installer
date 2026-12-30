@@ -1,5 +1,64 @@
 # Changelog
 
+## v2.6.0-rc5 – 2026-08-17
+
+- Fixed autostart ownership validation for the managed disabled desktop-entry
+  representation written by desktop environments (`Hidden=true` and
+  `X-GNOME-Autostart-enabled=false`). It can now be safely enabled or removed,
+  while unrelated same-name files remain protected.
+
+## v2.6.0-rc4 – 2026-08-17
+
+- Made GUI configuration strictly capability-driven. Unsupported firmware
+  effects can no longer be selected, a single supported mode locks the effect
+  selector, and brightness, power, color, and Apply controls follow the active
+  backend's declared capabilities.
+- Preserved unsupported modes in saved profiles without silently converting or
+  deleting them when TCC is active.
+
+## v2.6.0-rc3 – 2026-08-17
+
+- Made GUI startup read-only: opening the window no longer reapplies the active
+  profile or rewrites all TCC keyboard zones.
+- Moved the one-time active-profile restore to coordinator startup. When
+  AC/battery automation is enabled it remains authoritative, with no fallback
+  to the active profile when the current power state has no assignment.
+- Installer upgrades now pause only an already-running managed coordinator and
+  restart it after commit, or after rollback on failure, so new service code is
+  activated without a reboot.
+
+## v2.6.0-rc2 – 2026-08-17
+
+- Fixed a GUI event loop that could consume an entire CPU core and drive the
+  cooling fans at full speed. Profile changes now watch only the atomic state
+  file instead of the configuration directory containing the app's own lock
+  files.
+- Added regression coverage for exact-file watching and stable watcher reuse.
+
+## v2.6.0-rc1 – 2026-08-16
+
+- Added one authoritative `xmg-backlightd` user D-Bus service; GUI, tray,
+  resume, and AC/battery automation are clients and no longer access hardware.
+- Added capability-driven TCC D-Bus, kernel sysfs, and exclusive USB backends
+  with strict blocked states and no unsafe backend traversal.
+- Restricted kernel detach to the generic `usbhid` binding that every stock
+  system attaches to the controller. The bundled 0.4.post2 driver refuses any
+  other kernel owner (such as `ite_8291`) and releases libusb resources
+  explicitly.
+- Added TCC static/per-key RGB and brightness mapping, sysfs numeric zone
+  discovery with buffered frames, and non-destructive unsupported-effect
+  handling.
+- Removed the old CLI execution layer, restore helper, and separate automation
+  daemon from the application package.
+- Added backend status/redetection to the GUI and backend state to diagnostic
+  exports.
+- Expanded tests for backend priority, kernel-owner blocking, TCC JSON, sysfs
+  batching/finalization, and the wheel-level usbhid-only detach invariant.
+- Made uninstall stop and disable the new coordinator and legacy user services
+  before removing their units, reload reachable user managers, support
+  all-user integration cleanup without forced profile deletion, and remove
+  safely owned installer metadata during a full purge.
+
 ## v2.5.0-rc1 – 2026-07-20
 
 - Bundled and verified the authoritative `ite8291r3-ctl` 0.4.post1 driver with explicit `048d:600b` revision `0003` support and no driver fallback to PyPI.

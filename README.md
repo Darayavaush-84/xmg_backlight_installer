@@ -10,9 +10,11 @@
 > [Download the latest Control Center](https://github.com/Darayavaush-84/XMG-Control-Center-Linux/releases/latest) · [Installation guide](https://github.com/Darayavaush-84/XMG-Control-Center-Linux/blob/main/INSTALL.md)
 
 XMG Backlight Installer deploys XMG Backlight Management, a PySide6 GUI for
-ITE 8291 RGB keyboard controllers used in XMG/Tongfang laptops. Release 2.5.0-rc1
-ships its own audited driver wheel: it does not depend on, replace, or fall
-back to an unrelated `ite8291r3-ctl` installation.
+ITE 8291 RGB keyboard controllers used in XMG/Tongfang laptops. Release
+2.6.0-rc5 uses one user service and three capability-driven backends: TUXEDO
+Control Center D-Bus, the kernel LED interface, and exclusive direct USB. It
+ships its own audited driver wheel and never falls back to an unrelated
+`ite8291r3-ctl` installation.
 
 The low-level driver is derived from
 [`pobrn/ite8291r3-ctl`](https://github.com/pobrn/ite8291r3-ctl) 0.4. Thanks to
@@ -26,7 +28,7 @@ Barnabás Pőcze and all upstream contributors for their work.
 | --- | --- |
 | `driver/` | Source and GPLv2 license of the bundled driver fork. |
 | `vendor/` | Versioned driver and pyusb wheels plus their SHA-256 manifest. |
-| `source/xmg_backlight/` | GPLv3 GUI, automation daemon, persistence, and diagnostics. |
+| `source/xmg_backlight/` | GPLv3 GUI, backend coordinator, persistence, automation, and diagnostics. |
 | `installer_lib/` | Artifact, ownership, transaction, process, and udev logic. |
 | `tests/` | Headless logic and integration tests. |
 | `install.py` | Transactional system installer and uninstaller. |
@@ -54,11 +56,28 @@ The driver and pyusb wheels are local repository artifacts and are installed
 offline with `--no-index --no-deps`. Runtime packages are never installed into
 the system Python.
 
-The bundled driver uses direct USB access and cannot safely share the same HID
-interface with the `ite_8291` module from `tuxedo-drivers`. This release
-candidate does not alter modprobe configuration automatically. Systems using
-that module should treat XMG Backlight and the kernel RGB driver as alternative
-owners and report any TUXEDO Control Center interaction during testing.
+The coordinator enforces one hardware owner. It prefers TCC D-Bus, then a
+writable kernel LED interface, and uses direct USB only when neither USB
+interface has a kernel owner other than the generic `usbhid` binding, which the
+bundled driver detaches as upstream does. It never detaches any other driver,
+and never binds, unbinds, blacklists, or loads a kernel module. A detected kernel interface without a secure write
+channel is reported as blocked; direct USB is not attempted behind it.
+
+Current TCC/kernel support covers power, brightness, static RGB, and per-key
+RGB zones. Firmware animations remain stored in profiles but are not applied
+until the exclusive USB backend is available. No profile is silently converted
+or deleted.
+
+Runtime architecture:
+
+```text
+GUI / tray / resume / AC-battery automation
+                    |
+                    v
+          xmg-backlightd (user D-Bus)
+                    |
+       TCC D-Bus | sysfs | isolated USB driver
+```
 
 ## Installation
 
@@ -107,11 +126,14 @@ sudo python3 install.py --uninstall
 Additional explicit scopes are available:
 
 ```bash
-# Also remove the dedicated application venv
+# Also remove the dedicated application venv, installer state, and logs
 sudo python3 install.py --uninstall --purge
 
 # Also remove the invoking user's profiles/settings
 sudo python3 install.py --uninstall --purge-user-data
+
+# Remove managed integrations for every desktop user, preserving profiles
+sudo python3 install.py --uninstall --all-users
 
 # Purge profiles/settings and integrations for every desktop user
 sudo python3 install.py --uninstall --purge-user-data --all-users
@@ -120,11 +142,14 @@ sudo python3 install.py --uninstall --purge-user-data --all-users
 sudo python3 install.py --uninstall --purge --purge-user-data --all-users
 ```
 
-Destructive flags without `--uninstall` are rejected. `--all-users` also
-requires `--purge-user-data`. Before removing anything, the uninstaller checks
-every requested target; a modified or unowned artifact aborts the operation.
-System files and directories are then removed transactionally. There is no
-global-pip cleanup and no package-uninstall fallback.
+Destructive flags without `--uninstall` are rejected. Before removing anything,
+the uninstaller checks every requested target; a modified or unowned artifact
+aborts the operation. For each selected user it stops and disables only managed
+XMG Backlight services, removes their units and enablement links, and reloads
+the reachable user service manager before deleting the application code.
+System files and directories are removed transactionally. `--purge` also
+removes safely owned installer state and logs; unknown content is preserved and
+reported. There is no global-pip cleanup and no package-uninstall fallback.
 
 ## Profiles and persistence
 
@@ -135,7 +160,8 @@ locked document:
 ~/.config/backlight-linux/state.json
 ```
 
-Release 2.5.0-rc1 migrates the older `profile.json` and `settings.json` documents
+Release 2.6.0-rc5 preserves the one-time migration of the older `profile.json`
+and `settings.json` documents
 once. Writes use a unique temporary file, `fsync`, and atomic replacement.
 Profile revisions prevent stale writers from overwriting newer state. Renaming
 or deleting a profile updates its power assignments in the same atomic commit.
@@ -143,30 +169,34 @@ or deleting a profile updates its power assignments in the same atomic commit.
 If a power state has no assigned profile, automation performs no change; it
 does not silently apply another profile.
 
-## Resume and power automation
+## Coordinator, resume, and power automation
 
-Both features use one user unit:
+Hardware access and both automation features use one user unit:
 
 ```text
-keyboard-backlight-automation.service
+xmg-backlight.service
 ```
 
-The daemon listens to login1 `PrepareForSleep(bool)` and UPower
-`PropertiesChanged` events. It does not synthesize user `sleep.target` units,
-poll the clock, or guess that a time jump means resume. Enabling either feature
-reconciles and restarts the managed unit so upgraded code is used immediately.
+The daemon owns `org.xmg.Backlight` on the user bus, serializes every operation,
+and listens to login1 `PrepareForSleep(bool)` and UPower `PropertiesChanged`.
+It restores the active profile once when it starts unless AC/battery automation
+is enabled; opening the GUI only reads the current backend and keyboard state.
+It does not synthesize user `sleep.target` units, poll the clock, or guess that
+a time jump means resume. GUI and automation never access USB, sysfs, or TCC
+directly.
 
 Useful diagnostics:
 
 ```bash
-systemctl --user status keyboard-backlight-automation.service
-journalctl --user -u keyboard-backlight-automation.service -b
+systemctl --user status xmg-backlight.service
+journalctl --user -u xmg-backlight.service -b
 ite8291r3-ctl query --devices
 ```
 
 The GUI log export creates an atomic ZIP containing the unified state,
-installer log when readable, driver information, automation journal, activity
-buffer, and a `collection-report.json` that lists collection errors explicitly.
+installer log when readable, backend probes/capabilities/state, coordinator
+journal, activity buffer, and a `collection-report.json` that lists collection
+errors explicitly.
 
 ## Development and verification
 
@@ -177,10 +207,11 @@ python3 -m unittest discover -s tests -v
 python3 -m compileall -q install.py installer_lib source driver/src tests
 ```
 
-The suite covers command capabilities, state verification, persistence and
-migration, profile transformations, automation events, service ownership,
-driver timeouts, diagnostics, installer transactions, artifact tampering,
-udev security, venv relocation, and offline wheel installation.
+The suite covers backend priority and blocked states, TCC payload validation,
+sysfs batching, the usbhid-only detach invariant, persistence and migration, profile
+transformations, automation events, service ownership, diagnostics, installer
+transactions, artifact tampering, udev security, venv relocation, and offline
+wheel installation.
 
 To rebuild the driver wheel, build from `driver/`, replace only the matching
 artifact under `vendor/`, and update its SHA-256 in `vendor/manifest.json`.
@@ -191,5 +222,6 @@ artifact under `vendor/`, and update its SHA-256 in `vendor/manifest.json`.
 - Bundled `ite8291r3-ctl` fork: GNU GPL v2.0-only; see
   [`driver/LICENSE`](driver/LICENSE).
 
-The driver is distributed as a separate command-line component. The GUI invokes
-its executable and does not import or link its Python package.
+The GPLv2 driver remains a separate command-line process. Only the USB backend
+inside `xmg-backlightd` launches it; the GPLv3 service does not import or link
+its Python package, and the GUI communicates only with the service D-Bus API.
